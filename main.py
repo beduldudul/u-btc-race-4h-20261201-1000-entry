@@ -56,7 +56,13 @@ ENTRY_BAND_BPS = 15               # fast EMA must exceed slow EMA by this to go 
 EXIT_BAND_BPS = 20                # fast EMA must fall below slow EMA by this to go flat
 CONFIRM_BARS = 8                  # consecutive bars the band must hold
 COOLDOWN_BARS = 45                # bars after a flip before the next flip
-SLOPE_BARS = 20                   # slow EMA must rise over this many bars to enter
+SLOPE_BARS = 20
+ATR_BARS = 14
+ATR_SOFT_BPS = 60
+ATR_HALT_BPS = 120
+TREND_MIN_BPS = 25
+DD_GUARD_BPS = 500
+DD_PAUSE_BARS = 30                   # slow EMA must rise over this many bars to enter
 
 FLOOR_PER_240 = 24                # target trades per 240 bars (guardrail needs 20)
 FLOOR_SLACK = 2
@@ -97,6 +103,10 @@ class Bot:
     def __init__(self):
         self.ema_fast = None
         self.ema_slow = None
+        self.prev_close = None
+        self.atr = 0
+        self.peak_equity = None
+        self.dd_paused_until = -1
         self.slow_hist = []          # slow EMA values, for the slope filter
         self.want_long = False
         self.confirm_count = 0
@@ -106,6 +116,21 @@ class Bot:
         self.ins_open = None         # "buy" | "sell" | None
         self.ins_bar = 0
         self.last_bar_t = None
+
+    def _trend_sep_bps(self):
+        if self.ema_fast is None or self.ema_slow is None:
+            return 0
+        slow = int(self.ema_slow)
+        if slow <= 0:
+            return 0
+        return abs(int(self.ema_fast) - slow) * 10000 // slow
+
+    def _vol_scale_pct(self):
+        if self.atr > ATR_HALT_BPS:
+            return 0
+        if self.atr > ATR_SOFT_BPS:
+            return 50
+        return 100
 
     def on_batch(self, state, batch):
         for fill in batch.get("fills", []):
@@ -136,6 +161,16 @@ class Bot:
         self.slow_hist.append(self.ema_slow)
         k = self.bar_index
         self.bar_index += 1
+        if self.prev_close is None:
+            self.atr = 0
+        else:
+            move_bps = abs(close - self.prev_close) * 10000 // max(close, 1)
+            self.atr = (self.atr * (ATR_BARS - 1) + move_bps) // ATR_BARS
+        self.prev_close = close
+        if self.peak_equity is None:
+            self.peak_equity = state.equity
+        elif state.equity > self.peak_equity:
+            self.peak_equity = state.equity
         if k < max(EMA_FAST, EMA_SLOW) + SLOPE_BARS:
             return []
 
@@ -169,6 +204,21 @@ class Bot:
         held_qty = held.qty if held is not None else 0
         cur_val = state.value(SYMBOL, held_qty)
         target = state.equity if self.want_long else 0
+        if self.want_long and self.last_flip == k and (
+                self._trend_sep_bps() < TREND_MIN_BPS or self.atr > ATR_HALT_BPS):
+            self.want_long = False
+            self.last_flip = k - COOLDOWN_BARS
+            target = 0
+        scale = self._vol_scale_pct()
+        if scale < 100:
+            target = target * scale // 100
+        if self.peak_equity is not None and state.equity < self.peak_equity - DD_GUARD_BPS * self.peak_equity // 10000:
+            self.want_long = False
+            self.dd_paused_until = k + DD_PAUSE_BARS
+            target = 0
+        elif k <= self.dd_paused_until:
+            self.want_long = False
+            target = 0
         orders = []
         has_buy = False
         has_sell = False
